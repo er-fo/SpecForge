@@ -14,14 +14,14 @@ groups and strict FP32/BF16 numerical stratification. It runs on a single
 device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
 splits across ranks is refused:
 
-* ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
-  with :class:`torch.optim.Muon`. ``matrix_lr`` is required and
+* ``muon``: Keller Jordan's Muon (original LR scaling), bitwise-aligned with
+  :class:`torch.optim.Muon`. ``matrix_lr`` is required and
   ``matrix_weight_decay`` is 0 unless set.
-* ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
-  defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
-* ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback
-  (``adjust_lr_fn="hyperball"``), persisting each matrix's target radius ``R``
-  in ``state[param]["sphere_radius"]``.
+* ``moonlight``: Moonshot's RMS-matched scaling, defaulting ``matrix_lr`` and
+  ``matrix_weight_decay`` to the AdamW values.
+* ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback,
+  persisting each matrix's initial Frobenius radius ``R = ||W0||_F`` in
+  ``state[param]["sphere_radius"]``.
 """
 
 from __future__ import annotations
@@ -41,15 +41,14 @@ from specforge.utils import print_on_rank0
 
 logger = logging.getLogger(__name__)
 
-#: The LR rule each built-in matrix optimizer preset fixes.
+#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
+MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon", "muonH")
+
+#: The LR scaling rule each orthogonal-update preset fixes.
 _ADJUST_LR_FN_BY_PRESET: Dict[str, str] = {
     "moonlight": "match_rms_adamw",
     "muon": "original",
-    "muonH": "hyperball",
 }
-
-#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
-MATRIX_OPTIMIZERS: Tuple[str, ...] = tuple(_ADJUST_LR_FN_BY_PRESET)
 
 #: Quintic Newton-Schulz coefficients matching ``torch.optim.Muon``.
 DEFAULT_NS_COEFFICIENTS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -62,14 +61,6 @@ _NS_DTYPE_BY_NAME: Dict[str, torch.dtype] = {
     "float32": torch.float32,
 }
 
-_SPHERE_RADIUS_MODES: Tuple[str, ...] = (
-    "init_norm",
-    "sqrt_fan_out",
-    "sqrt_min_dim",
-    "sqrt_max_dim",
-    "unit",
-)
-
 _COMMON_EXTRA_KEYS = frozenset(
     {
         "matrix_lr",
@@ -78,12 +69,8 @@ _COMMON_EXTRA_KEYS = frozenset(
         "nesterov",
         "ns_steps",
         "ns_dtype",
-        "ns_coefficients",
-        "ns_eps",
-        "adjust_lr_fn",
     }
 )
-_MUONH_EXTRA_KEYS = _COMMON_EXTRA_KEYS | frozenset({"sphere_radius_mode"})
 
 # Path segments that always stay on auxiliary AdamW even if a parameter is 2-D
 # inside a decoder block (e.g. zero-initialized conv kernel_projection, MoE
@@ -162,10 +149,6 @@ class MatrixOptimizerConfig:
     nesterov: bool
     ns_steps: int
     ns_dtype_name: str
-    ns_coefficients: Tuple[float, float, float]
-    ns_eps: float
-    adjust_lr_fn: str
-    sphere_radius_mode: Optional[str] = None
 
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
@@ -195,17 +178,11 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         )
 
     extra = dict(spec.extra)
-    allowed_keys = _MUONH_EXTRA_KEYS if kind == "muonH" else _COMMON_EXTRA_KEYS
-    unknown = sorted(set(extra) - allowed_keys)
+    unknown = sorted(set(extra) - _COMMON_EXTRA_KEYS)
     if unknown:
-        hint = (
-            " (sphere_radius_mode is only valid for optimizer='muonH')"
-            if "sphere_radius_mode" in unknown
-            else ""
-        )
         raise ValueError(
             f"{kind} optimizer received unknown optimizer_options {unknown}; "
-            f"allowed={sorted(allowed_keys)}{hint}"
+            f"allowed={sorted(_COMMON_EXTRA_KEYS)}"
         )
 
     # matrix_lr: required for muon and muonH (step scale differs by ~9-23x
@@ -284,45 +261,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         )
     ns_dtype_name = raw_ns_dtype
 
-    raw_coeffs = extra.get("ns_coefficients", DEFAULT_NS_COEFFICIENTS)
-    if (
-        not isinstance(raw_coeffs, (tuple, list))
-        or len(raw_coeffs) != 3
-        or not all(_is_real_number(c) for c in raw_coeffs)
-    ):
-        raise ValueError(
-            f"{kind} optimizer_options.ns_coefficients must be a 3-element sequence "
-            f"of finite floats, got {raw_coeffs!r}"
-        )
-    ns_coefficients = (float(raw_coeffs[0]), float(raw_coeffs[1]), float(raw_coeffs[2]))
-
-    raw_ns_eps = extra.get("ns_eps", DEFAULT_NS_EPS)
-    if not _is_real_number(raw_ns_eps) or float(raw_ns_eps) <= 0.0:
-        raise ValueError(
-            f"{kind} optimizer_options.ns_eps must be a positive finite float, "
-            f"got {raw_ns_eps!r}"
-        )
-    ns_eps = float(raw_ns_eps)
-
-    # The preset is the choice of LR rule; the option may only restate it.
-    adjust_lr_fn = _ADJUST_LR_FN_BY_PRESET[kind]
-    if extra.get("adjust_lr_fn", adjust_lr_fn) != adjust_lr_fn:
-        raise ValueError(
-            f"optimizer={kind!r} fixes adjust_lr_fn={adjust_lr_fn!r}, got "
-            f"{extra['adjust_lr_fn']!r}; pick the rule by preset: "
-            f"{_ADJUST_LR_FN_BY_PRESET}"
-        )
-
-    sphere_radius_mode: Optional[str] = None
-    if kind == "muonH":
-        raw_mode = extra.get("sphere_radius_mode", "init_norm")
-        if not isinstance(raw_mode, str) or raw_mode not in _SPHERE_RADIUS_MODES:
-            raise ValueError(
-                "muonH optimizer_options.sphere_radius_mode must be one of "
-                f"{list(_SPHERE_RADIUS_MODES)}, got {raw_mode!r}"
-            )
-        sphere_radius_mode = raw_mode
-
     return MatrixOptimizerConfig(
         kind=kind,
         matrix_lr=matrix_lr,
@@ -335,10 +273,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         nesterov=nesterov,
         ns_steps=ns_steps,
         ns_dtype_name=ns_dtype_name,
-        ns_coefficients=ns_coefficients,
-        ns_eps=ns_eps,
-        adjust_lr_fn=adjust_lr_fn,
-        sphere_radius_mode=sphere_radius_mode,
     )
 
 
@@ -659,19 +593,6 @@ def adjust_matrix_lr(lr: float, adjust_lr_fn: str, param_shape: Sequence[int]) -
     return float(lr) * ratio
 
 
-def _target_radius_from_shape(mode: str, shape: Tuple[int, int]) -> float:
-    rows, cols = int(shape[0]), int(shape[1])
-    if mode == "sqrt_fan_out":
-        return math.sqrt(rows)
-    if mode == "sqrt_min_dim":
-        return math.sqrt(min(rows, cols))
-    if mode == "sqrt_max_dim":
-        return math.sqrt(max(rows, cols))
-    if mode == "unit":
-        return 1.0
-    raise ValueError(f"unsupported shape-based sphere_radius_mode={mode!r}")
-
-
 def _reject_sharded_placement(param: torch.Tensor, name: str) -> None:
     """Refuse a matrix whose rows FSDP2 splits across ranks.
 
@@ -750,6 +671,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             cleaned_groups.append(group)
 
         defaults: Dict[str, Any] = {
+            "kind": config.kind,
             "lr": config.adamw_lr,
             "weight_decay": config.adamw_weight_decay,
             "betas": config.betas,
@@ -758,20 +680,13 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             "nesterov": config.nesterov,
             "ns_steps": config.ns_steps,
             "ns_dtype": config.ns_dtype_name,
-            "ns_coefficients": config.ns_coefficients,
-            "ns_eps": config.ns_eps,
-            "adjust_lr_fn": config.adjust_lr_fn,
-            "sphere_radius_mode": config.sphere_radius_mode,
         }
         super().__init__(cleaned_groups, defaults)
 
         # Validate matrix parameter shapes and muonH zero weight decay.
         for g_idx, group in enumerate(self.param_groups):
             if group["is_matrix"]:
-                if (
-                    group["adjust_lr_fn"] == "hyperball"
-                    and group["weight_decay"] != 0.0
-                ):
+                if group["kind"] == "muonH" and group["weight_decay"] != 0.0:
                     raise ValueError(
                         "muonH / hyperball matrix group requires weight_decay=0.0, "
                         f"got {group['weight_decay']!r}"
@@ -873,8 +788,6 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
     def _ensure_sphere_radii(
         self,
         params: Sequence[torch.Tensor],
-        *,
-        sphere_radius_mode: str,
     ) -> List[torch.Tensor]:
         """Return FP32 0-D ``sphere_radius`` tensors, initializing any missing ones."""
         missing_indices: List[int] = []
@@ -897,54 +810,26 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 for idx in missing_indices
             ]
             init_norms = torch.stack(local_sqs).sqrt()
-            if sphere_radius_mode == "init_norm":
-                radii_vec = init_norms
-            else:
-                radii_vec = torch.tensor(
-                    [
-                        _target_radius_from_shape(
-                            sphere_radius_mode,
-                            (int(params[idx].shape[0]), int(params[idx].shape[1])),
-                        )
-                        for idx in missing_indices
-                    ],
-                    dtype=torch.float32,
-                    device=device,
-                )
 
             # One host check on step 0 initialization only: never silently freeze
-            # or teleport a zero-initialized parameter under muonH.
-            valid_mask = (
-                (init_norms > 0.0)
-                & torch.isfinite(init_norms)
-                & (radii_vec > 0.0)
-                & torch.isfinite(radii_vec)
-            )
+            # a zero-initialized parameter under muonH.
+            valid_mask = (init_norms > 0.0) & torch.isfinite(init_norms)
             if not bool(valid_mask.all().item()):
                 bad_pos = (~valid_mask).nonzero(as_tuple=False).reshape(-1).tolist()
                 bad_details = [
                     f"{self._param_name(params[missing_indices[pos]])!r} "
-                    f"(||W0||={float(init_norms[pos].item()):.6g}, "
-                    f"R={float(radii_vec[pos].item()):.6g})"
+                    f"(||W0||={float(init_norms[pos].item()):.6g})"
                     for pos in bad_pos
                 ]
                 raise ValueError(
-                    "muonH requires strictly positive finite initial norm and sphere "
-                    f"radius; invalid parameters: {', '.join(bad_details)}"
+                    "muonH requires strictly positive finite initial norm; "
+                    f"invalid parameters: {', '.join(bad_details)}"
                 )
 
             for pos, idx in enumerate(missing_indices):
                 p = params[idx]
                 p_local = _local_tensor(p)
-                radius = radii_vec[pos].to(device=p_local.device, dtype=torch.float32)
-                if sphere_radius_mode != "init_norm":
-                    init_norm = init_norms[pos].to(
-                        device=p_local.device, dtype=torch.float32
-                    )
-                    # Project onto the target sphere before the first update so
-                    # step 0 takes a step of relative size lr rather than
-                    # lr * R / ||W0||.
-                    p_local.mul_(radius / init_norm)
+                radius = init_norms[pos].to(device=p_local.device, dtype=torch.float32)
                 self.state[p]["sphere_radius"] = radius.clone()
 
         return [self.state[p]["sphere_radius"] for p in params]
@@ -976,9 +861,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Newton-Schulz of one whole update matrix, with the group's settings."""
         return newton_schulz_orthogonalize(
             update,
-            ns_coefficients=tuple(group["ns_coefficients"]),
             ns_steps=int(group["ns_steps"]),
-            eps=float(group["ns_eps"]),
             ns_dtype=_NS_DTYPE_BY_NAME[group["ns_dtype"]],
         )
 
@@ -992,30 +875,29 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         p_local = _local_tensor(param)
         if weight_decay != 0.0:
             p_local.mul_(1.0 - lr * weight_decay)
-        adjusted_lr = adjust_matrix_lr(lr, str(group["adjust_lr_fn"]), param.shape)
+        adjusted_lr = adjust_matrix_lr(
+            lr, _ADJUST_LR_FN_BY_PRESET[str(group["kind"])], param.shape
+        )
         p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
     @staticmethod
     def _unit_direction(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
         """The orthogonalized update scaled to unit Frobenius norm, in FP32."""
         ortho = HybridMatrixOptimizer._orthogonalize(group, update).to(torch.float32)
-        return ortho / (ortho.norm() + float(group["ns_eps"]))
+        return ortho / (ortho.norm() + DEFAULT_NS_EPS)
 
     def _step_whole_matrices(
         self, group: Dict[str, Any], params: Sequence[torch.Tensor]
     ) -> None:
         """Update matrices this rank holds whole: orthogonalize and apply locally."""
-        if group["adjust_lr_fn"] == "hyperball":
+        if group["kind"] == "muonH":
             lr = float(group["lr"])
-            ns_eps = float(group["ns_eps"])
-            radii = self._ensure_sphere_radii(
-                params, sphere_radius_mode=str(group["sphere_radius_mode"])
-            )
+            radii = self._ensure_sphere_radii(params)
             for p, radius in zip(params, radii):
                 direction = self._unit_direction(group, self._momentum_update(group, p))
                 p_local = _local_tensor(p)
                 p_local.add_(direction * (-lr * radius))
-                p_local.mul_(radius / (p_local.norm() + ns_eps))
+                p_local.mul_(radius / (p_local.norm() + DEFAULT_NS_EPS))
             return
         for p in params:
             update = self._momentum_update(group, p)

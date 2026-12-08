@@ -404,34 +404,19 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             )
         )
 
-        # sphere_radius_mode is muonH-only.
-        for kind in ("muon", "moonlight"):
-            with self.assertRaisesRegex(ValueError, "sphere_radius_mode"):
-                validate_optimizer_spec(
-                    OptimizerSpec(
-                        kind=kind,
-                        lr=1e-4,
-                        extra={"matrix_lr": 0.02, "sphere_radius_mode": "init_norm"},
-                    )
-                )
-
-        # The preset fixes adjust_lr_fn; the option may only restate it.
-        validate_optimizer_spec(
-            OptimizerSpec(kind="moonlight", extra={"adjust_lr_fn": "match_rms_adamw"})
-        )
-        for kind, other_rule in (
-            ("muon", "match_rms_adamw"),
-            ("moonlight", "original"),
-            ("muonH", "original"),
+        # Internal-only knobs are not exposed as optimizer_options.
+        for kind, forbidden_key, value in (
+            ("moonlight", "adjust_lr_fn", "original"),
+            ("muonH", "adjust_lr_fn", "hyperball"),
+            ("moonlight", "ns_coefficients", (3.0, -4.0, 2.0)),
+            ("moonlight", "ns_eps", 1e-6),
+            ("muonH", "sphere_radius_mode", "init_norm"),
         ):
-            with self.assertRaisesRegex(ValueError, "fixes adjust_lr_fn"):
-                validate_optimizer_spec(
-                    OptimizerSpec(
-                        kind=kind,
-                        lr=1e-4,
-                        extra={"matrix_lr": 0.02, "adjust_lr_fn": other_rule},
-                    )
-                )
+            extra = {forbidden_key: value}
+            if kind == "muonH":
+                extra["matrix_lr"] = 0.02
+            with self.assertRaisesRegex(ValueError, "unknown optimizer_options"):
+                validate_optimizer_spec(OptimizerSpec(kind=kind, extra=extra))
 
         # Unknown option, bad ns_dtype, bad ns_steps, bad momentum.
         with self.assertRaisesRegex(ValueError, "unknown optimizer_options"):
@@ -538,7 +523,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                     build_optimizer(_Blocks(), _preset_spec(kind))
 
     def test_validate_optimizer_resume_metadata_blocks_option_drift(self):
-        base_spec = _preset_spec("muonH", extra={"sphere_radius_mode": "init_norm"})
+        base_spec = _preset_spec("muonH")
         saved = {
             "optimizer_type": base_spec.kind,
             "param_group_policy": base_spec.param_group_policy,
@@ -546,24 +531,13 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
         }
         validate_optimizer_resume_metadata(saved, optimizer_spec=base_spec)
 
-        # Switching optimizer preset, ns_dtype, matrix_lr, or sphere_radius_mode fails.
+        # Switching optimizer preset, ns_dtype, or matrix_lr fails.
         for bad_spec in (
             _preset_spec("muon"),
             _preset_spec("moonlight"),
             OptimizerSpec(kind="adamw"),
-            _preset_spec(
-                "muonH",
-                ns_dtype="float32",
-                extra={"sphere_radius_mode": "init_norm"},
-            ),
-            _preset_spec(
-                "muonH",
-                extra={"matrix_lr": 0.05, "sphere_radius_mode": "init_norm"},
-            ),
-            _preset_spec(
-                "muonH",
-                extra={"sphere_radius_mode": "sqrt_fan_out"},
-            ),
+            _preset_spec("muonH", ns_dtype="float32"),
+            _preset_spec("muonH", extra={"matrix_lr": 0.05}),
         ):
             with self.assertRaises(ValueError):
                 validate_optimizer_resume_metadata(saved, optimizer_spec=bad_spec)
@@ -816,78 +790,52 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                                     f"max_diff={(p_ours - p_ref).abs().max().item()}",
                                 )
 
-    def test_muonh_hyperball_invariants_modes_and_zero_init_guard(self):
-        # 1. Zero-initialized matrix fails loudly with parameter name under both
-        # init_norm and shape-based radius modes.
-        for mode in ("init_norm", "unit"):
-            with self.subTest(zero_init_mode=mode):
-                torch.manual_seed(0)
-                bad_model = _SyntheticDraftModel()
-                with torch.no_grad():
-                    bad_model.backbone.layers[0].self_attn.v_proj.weight.zero_()
-                opt_bad = build_optimizer(
-                    bad_model,
-                    _preset_spec("muonH", extra={"sphere_radius_mode": mode}),
-                )
-                _assign_deterministic_grads(bad_model, 0)
-                with self.assertRaisesRegex(
-                    ValueError, r"backbone\.layers\.0\.self_attn\.v_proj\.weight"
-                ):
-                    opt_bad.step()
-
-        # 2. All sphere_radius_mode variants maintain exact FP32 target radius R.
-        for mode in (
-            "init_norm",
-            "sqrt_fan_out",
-            "sqrt_min_dim",
-            "sqrt_max_dim",
-            "unit",
+    def test_muonh_hyperball_invariants_and_zero_init_guard(self):
+        # 1. Zero-initialized matrix fails loudly with its parameter name.
+        torch.manual_seed(0)
+        bad_model = _SyntheticDraftModel()
+        with torch.no_grad():
+            bad_model.backbone.layers[0].self_attn.v_proj.weight.zero_()
+        opt_bad = build_optimizer(bad_model, _preset_spec("muonH"))
+        _assign_deterministic_grads(bad_model, 0)
+        with self.assertRaisesRegex(
+            ValueError, r"backbone\.layers\.0\.self_attn\.v_proj\.weight"
         ):
-            with self.subTest(sphere_radius_mode=mode):
-                torch.manual_seed(42)
-                model = _SyntheticDraftModel()
-                initial_norms = {
-                    name: p.detach().float().norm().item()
-                    for name, p in model.named_parameters()
-                    if p.requires_grad
-                }
-                opt = build_optimizer(
-                    model,
-                    _preset_spec("muonH", extra={"sphere_radius_mode": mode}),
+            opt_bad.step()
+
+        # 2. Every matrix keeps its initial Frobenius radius R = ||W0||_F across steps.
+        torch.manual_seed(42)
+        model = _SyntheticDraftModel()
+        initial_norms = {
+            name: p.detach().float().norm().item()
+            for name, p in model.named_parameters()
+            if p.requires_grad
+        }
+        opt = build_optimizer(model, _preset_spec("muonH"))
+        matrix_params = [
+            (name, p)
+            for name, p in model.named_parameters()
+            if p.requires_grad
+            and any(
+                p is mp
+                for g in opt.param_groups
+                if g["is_matrix"]
+                for mp in g["params"]
+            )
+        ]
+        for step in range(12):
+            _assign_deterministic_grads(model, step)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            for name, p in matrix_params:
+                expected_r = initial_norms[name]
+                stored_r = float(opt.state[p]["sphere_radius"].item())
+                self.assertAlmostEqual(stored_r, expected_r, places=5)
+                actual_norm = float(p.detach().float().norm().item())
+                self.assertTrue(
+                    math.isclose(actual_norm, expected_r, rel_tol=1e-6, abs_tol=1e-6),
+                    f"step {step} {name}: norm={actual_norm} != R={expected_r}",
                 )
-                matrix_params = [
-                    (name, p)
-                    for name, p in model.named_parameters()
-                    if p.requires_grad
-                    and any(
-                        p is mp
-                        for g in opt.param_groups
-                        if g["is_matrix"]
-                        for mp in g["params"]
-                    )
-                ]
-                for step in range(12):
-                    _assign_deterministic_grads(model, step)
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    for name, p in matrix_params:
-                        m, n = p.shape
-                        expected_r = {
-                            "init_norm": initial_norms[name],
-                            "sqrt_fan_out": math.sqrt(m),
-                            "sqrt_min_dim": math.sqrt(min(m, n)),
-                            "sqrt_max_dim": math.sqrt(max(m, n)),
-                            "unit": 1.0,
-                        }[mode]
-                        stored_r = float(opt.state[p]["sphere_radius"].item())
-                        self.assertAlmostEqual(stored_r, expected_r, places=5)
-                        actual_norm = float(p.detach().float().norm().item())
-                        self.assertTrue(
-                            math.isclose(
-                                actual_norm, expected_r, rel_tol=1e-6, abs_tol=1e-6
-                            ),
-                            f"step {step} {name}: norm={actual_norm} != R={expected_r}",
-                        )
 
     def test_muonh_matches_independent_hyperball_formula(self):
         """Compare muonH against a standalone implementation of the Hyperball update."""
@@ -908,97 +856,83 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                 x = a * x + (b * gram + c * (gram @ gram)) @ x
             return x.T if transposed else x
 
-        for mode in ("init_norm", "unit", "sqrt_fan_out"):
-            for nesterov in (True, False):
-                with self.subTest(sphere_radius_mode=mode, nesterov=nesterov):
-                    torch.manual_seed(17)
-                    model_ours = _SyntheticDraftModel()
-                    model_ref = copy.deepcopy(model_ours)
-                    spec = OptimizerSpec(
-                        kind="muonH",
-                        lr=adamw_lr,
-                        weight_decay=0.02,
-                        param_group_policy="muon_matrix",
-                        extra={
-                            "matrix_lr": matrix_lr,
-                            "momentum": momentum,
-                            "nesterov": nesterov,
-                            "ns_steps": 5,
-                            "ns_dtype": "float32",
-                            "ns_eps": ns_eps,
-                            "sphere_radius_mode": mode,
-                        },
-                    )
-                    opt_ours = build_optimizer(model_ours, spec)
+        for nesterov in (True, False):
+            with self.subTest(nesterov=nesterov):
+                torch.manual_seed(17)
+                model_ours = _SyntheticDraftModel()
+                model_ref = copy.deepcopy(model_ours)
+                spec = OptimizerSpec(
+                    kind="muonH",
+                    lr=adamw_lr,
+                    weight_decay=0.02,
+                    param_group_policy="muon_matrix",
+                    extra={
+                        "matrix_lr": matrix_lr,
+                        "momentum": momentum,
+                        "nesterov": nesterov,
+                        "ns_steps": 5,
+                        "ns_dtype": "float32",
+                    },
+                )
+                opt_ours = build_optimizer(model_ours, spec)
 
-                    group_map = classify_muon_parameters(
-                        model_ref.named_parameters()
-                    ).as_group_map()
-                    ref_matrix = [
-                        p
-                        for n, p in model_ref.named_parameters()
-                        if p.requires_grad and group_map[n] == "matrix"
-                    ]
-                    ref_decay = [
-                        p
-                        for n, p in model_ref.named_parameters()
-                        if p.requires_grad and group_map[n] == "adamw_decay"
-                    ]
-                    ref_no_decay = [
-                        p
-                        for n, p in model_ref.named_parameters()
-                        if p.requires_grad and group_map[n] == "adamw_no_decay"
-                    ]
-                    opt_ref_adamw = torch.optim.AdamW(
-                        [
-                            {"params": ref_decay, "weight_decay": 0.02},
-                            {"params": ref_no_decay, "weight_decay": 0.0},
-                        ],
-                        lr=adamw_lr,
-                    )
-                    ref_buffers: Dict[int, torch.Tensor] = {}
-                    ref_radii: Dict[int, torch.Tensor] = {}
+                group_map = classify_muon_parameters(
+                    model_ref.named_parameters()
+                ).as_group_map()
+                ref_matrix = [
+                    p
+                    for n, p in model_ref.named_parameters()
+                    if p.requires_grad and group_map[n] == "matrix"
+                ]
+                ref_decay = [
+                    p
+                    for n, p in model_ref.named_parameters()
+                    if p.requires_grad and group_map[n] == "adamw_decay"
+                ]
+                ref_no_decay = [
+                    p
+                    for n, p in model_ref.named_parameters()
+                    if p.requires_grad and group_map[n] == "adamw_no_decay"
+                ]
+                opt_ref_adamw = torch.optim.AdamW(
+                    [
+                        {"params": ref_decay, "weight_decay": 0.02},
+                        {"params": ref_no_decay, "weight_decay": 0.0},
+                    ],
+                    lr=adamw_lr,
+                )
+                ref_buffers: Dict[int, torch.Tensor] = {}
+                ref_radii: Dict[int, torch.Tensor] = {}
 
-                    for step in range(4):
-                        _assign_deterministic_grads(model_ours, step)
-                        _assign_deterministic_grads(model_ref, step)
-                        opt_ours.step()
-                        with torch.no_grad():
-                            for p in ref_matrix:
-                                if id(p) not in ref_radii:
-                                    w0_norm = p.float().square().sum().sqrt()
-                                    if mode == "init_norm":
-                                        r = w0_norm
-                                    elif mode == "unit":
-                                        r = torch.tensor(1.0, dtype=torch.float32)
-                                        p.mul_(r / w0_norm)
-                                    else:
-                                        r = torch.tensor(
-                                            math.sqrt(p.shape[0]), dtype=torch.float32
-                                        )
-                                        p.mul_(r / w0_norm)
-                                    ref_radii[id(p)] = r
-                                r = ref_radii[id(p)]
-                                buf = ref_buffers.setdefault(id(p), torch.zeros_like(p))
-                                buf.lerp_(p.grad, 1.0 - momentum)
-                                upd = p.grad.lerp(buf, momentum) if nesterov else buf
-                                ortho = _ref_ns_fp32(upd)
-                                unit_dir = ortho / (ortho.norm() + ns_eps)
-                                cand = p - matrix_lr * r * unit_dir
-                                p.copy_(cand * (r / (cand.norm() + ns_eps)))
-                        opt_ref_adamw.step()
-                        opt_ours.zero_grad(set_to_none=True)
-                        opt_ref_adamw.zero_grad(set_to_none=True)
+                for step in range(4):
+                    _assign_deterministic_grads(model_ours, step)
+                    _assign_deterministic_grads(model_ref, step)
+                    opt_ours.step()
+                    with torch.no_grad():
+                        for p in ref_matrix:
+                            if id(p) not in ref_radii:
+                                ref_radii[id(p)] = p.float().square().sum().sqrt()
+                            r = ref_radii[id(p)]
+                            buf = ref_buffers.setdefault(id(p), torch.zeros_like(p))
+                            buf.lerp_(p.grad, 1.0 - momentum)
+                            upd = p.grad.lerp(buf, momentum) if nesterov else buf
+                            ortho = _ref_ns_fp32(upd)
+                            unit_dir = ortho / (ortho.norm() + ns_eps)
+                            cand = p - matrix_lr * r * unit_dir
+                            p.copy_(cand * (r / (cand.norm() + ns_eps)))
+                    opt_ref_adamw.step()
+                    opt_ours.zero_grad(set_to_none=True)
+                    opt_ref_adamw.zero_grad(set_to_none=True)
 
-                        for (name, p_ours), (_, p_ref) in zip(
-                            model_ours.named_parameters(),
-                            model_ref.named_parameters(),
-                        ):
-                            self.assertTrue(
-                                torch.allclose(p_ours, p_ref, atol=1e-6, rtol=1e-6),
-                                f"step {step} {name}: max_diff="
-                                f"{(p_ours - p_ref).abs().max().item()}",
-                            )
+                    for (name, p_ours), (_, p_ref) in zip(
+                        model_ours.named_parameters(),
+                        model_ref.named_parameters(),
+                    ):
+                        self.assertTrue(
+                            torch.allclose(p_ours, p_ref, atol=1e-6, rtol=1e-6),
+                            f"step {step} {name}: max_diff="
+                            f"{(p_ours - p_ref).abs().max().item()}",
+                        )
 
     def test_ns_dtype_bf16_vs_fp32_error_band_and_tiny_lr_fp32_writeback(self):
         torch.manual_seed(9)
