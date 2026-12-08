@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -11,12 +12,21 @@ import torch
 import torch.nn as nn
 
 from specforge.checkpoint.target import TargetWeights
+from specforge.config.draft.attention import MLASpec
+from specforge.config.draft.mlp import MoEExpertSpec, MoEFFNSpec, MoERouterSpec
+from specforge.config.draft.norm import RMSNormSpec
+from specforge.config.draft.residual import MHCResidualSpec
+from specforge.config.draft.rope import DefaultRoPESpec
 from specforge.loading import initialize_draft
+from specforge.modeling.draft.layers import DecoderLayer, MLAAttention, MoEFFN
+from specforge.modeling.draft.layers.residual import MHCResidual
+from specforge.modeling.draft.models.eagle_fusion import EagleDecoderStage
 from specforge.optimizers.matrix import (
     MAX_MATRIX_ASPECT_RATIO,
     classify_muon_parameters,
     format_partition_manifest,
 )
+from tests.test_modeling.test_canonical_eagle3 import model_config as eagle_config
 from tests.test_runtime.test_canonical_end_to_end import drafts
 from tests.test_runtime.test_canonical_training import target_directory
 
@@ -268,65 +278,199 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
         self.assertIn(f"Hidden matrices over {bound}:1", summary)
         self.assertIn("layers.0.tall.weight", summary)
 
-    def test_mla_midlayer_degenerate_and_3d_moe_expert_partitioning(self):
-        class _MixedCustomModel(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.midlayer = nn.Module()
-                self.midlayer.self_attn = nn.Module()
-                self.midlayer.self_attn.q_a_proj = nn.Linear(16, 8, bias=False)
-                self.midlayer.self_attn.q_a_layernorm = nn.LayerNorm(8)
-                self.midlayer.self_attn.q_b_proj = nn.Linear(8, 16, bias=False)
-                self.midlayer.self_attn.kv_a_proj_with_mqa = nn.Linear(
-                    16, 12, bias=False
+    def test_real_mla_moe_mhc_and_eagle4_components_partitioning(self):
+        hidden_size = 32
+        norm = RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0)
+        rope = DefaultRoPESpec(
+            interleaved=False, rope_theta=10000.0, partial_rotary_factor=1.0
+        )
+        mla_spec = MLASpec(
+            num_attention_heads=2,
+            q_lora_rank=8,
+            kv_lora_rank=6,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=6,
+            attention_bias=True,
+            is_causal=True,
+            sliding_window=None,
+            attention_dropout=0.0,
+            rope_parameters=None,
+        )
+        moe_spec = MoEFFNSpec(
+            num_experts=4,
+            num_experts_per_tok=2,
+            experts=MoEExpertSpec(intermediate_size=16, hidden_act="silu", gated=True),
+            shared_expert=MoEExpertSpec(
+                intermediate_size=16, hidden_act="silu", gated=True
+            ),
+            shared_expert_gate=True,
+            router=MoERouterSpec(
+                scoring="softmax",
+                normalize_top_k=True,
+                route_scale=1.0,
+                expert_bias=False,
+            ),
+        )
+
+        # 1. Real DecoderLayer combining MLAAttention, MoEFFN, and MHCResidual (V4 & V4.1).
+        for pre_from_prev in (False, True):
+            with self.subTest(mhc_pre_from_prev=pre_from_prev):
+                residual = MHCResidual(
+                    MHCResidualSpec(
+                        num_streams=4,
+                        sinkhorn_iters=4,
+                        eps=1e-6,
+                        rms_eps=1e-6,
+                        pre_from_prev=pre_from_prev,
+                    ),
+                    hidden_size=hidden_size,
                 )
-                self.midlayer.self_attn.kv_b_proj = nn.Linear(8, 16, bias=False)
-                self.midlayer.self_attn.o_proj = nn.Linear(16, 16, bias=False)
-                # Words containing excluded substrings ("bias", "conv") stay in matrix.
-                self.midlayer.self_attn.unbiased_proj = nn.Linear(16, 16, bias=False)
-                self.midlayer.self_attn.convert_proj = nn.Linear(16, 16, bias=False)
-                self.midlayer.mlp = nn.Module()
-                # MoE router (TopKRouter at mlp.gate) stays on aux AdamW; gate_proj stays in matrix.
-                self.midlayer.mlp.gate = nn.Linear(16, 8, bias=False)
-                self.midlayer.mlp.gate_proj = nn.Linear(16, 32, bias=False)
-                # Stacked 3-D MoE experts: must go to aux AdamW and appear in high_dim.
-                self.midlayer.mlp.experts_w1 = nn.Parameter(torch.randn(4, 32, 16))
-                # Degenerate [1, N] and [N, 1] 2-D weights inside decoder block -> aux AdamW.
-                self.midlayer.mlp.router_1xn = nn.Linear(16, 1, bias=False)
-                self.midlayer.mlp.router_nx1 = nn.Linear(1, 16, bias=False)
-                # Zero-init conv kernel_projection inside decoder block -> aux AdamW.
-                self.midlayer.attention_conv = nn.Module()
-                self.midlayer.attention_conv.kernel_projection = nn.Linear(
-                    16, 8, bias=False
+                layer = DecoderLayer(
+                    MLAAttention(
+                        mla_spec,
+                        input_size=hidden_size,
+                        hidden_size=hidden_size,
+                        norm=norm,
+                        rope=rope,
+                        backend="eager",
+                    ),
+                    MoEFFN(moe_spec, hidden_size=hidden_size),
+                    hidden_size=hidden_size,
+                    norm=norm,
+                    attention_connection=residual.build_connection(
+                        hidden_size=hidden_size,
+                        layer_index=0,
+                        sublayer="attention",
+                    ),
+                    mlp_connection=residual.build_connection(
+                        hidden_size=hidden_size,
+                        layer_index=0,
+                        sublayer="mlp",
+                    ),
                 )
 
-        model = _MixedCustomModel()
-        manifest = classify_muon_parameters(model.named_parameters())
-        expected = {
-            "midlayer.self_attn.q_a_proj.weight": "matrix",
-            "midlayer.self_attn.q_b_proj.weight": "matrix",
-            "midlayer.self_attn.kv_a_proj_with_mqa.weight": "matrix",
-            "midlayer.self_attn.kv_b_proj.weight": "matrix",
-            "midlayer.self_attn.o_proj.weight": "matrix",
-            "midlayer.self_attn.unbiased_proj.weight": "matrix",
-            "midlayer.self_attn.convert_proj.weight": "matrix",
-            "midlayer.self_attn.q_a_layernorm.weight": "adamw_no_decay",
-            "midlayer.self_attn.q_a_layernorm.bias": "adamw_no_decay",
-            "midlayer.mlp.gate.weight": "adamw_decay",
-            "midlayer.mlp.gate_proj.weight": "matrix",
-            "midlayer.mlp.experts_w1": "adamw_decay",
-            "midlayer.mlp.router_1xn.weight": "adamw_decay",
-            "midlayer.mlp.router_nx1.weight": "adamw_decay",
-            "midlayer.attention_conv.kernel_projection.weight": "adamw_decay",
-        }
-        self.assertEqual(manifest.as_group_map(), expected)
-        self.assertEqual(
-            [name for name, _ in manifest.high_dim],
-            ["midlayer.mlp.experts_w1"],
+                class _Backbone(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.layers = nn.ModuleList([layer])
+                        self.residual = residual
+
+                manifest = classify_muon_parameters(_Backbone().named_parameters())
+                expected = {
+                    # MLA projections -> matrix; biases and norms -> adamw_no_decay.
+                    "layers.0.self_attn.q_a_proj.weight": "matrix",
+                    "layers.0.self_attn.q_a_proj.bias": "adamw_no_decay",
+                    "layers.0.self_attn.q_a_layernorm.weight": "adamw_no_decay",
+                    "layers.0.self_attn.q_b_proj.weight": "matrix",
+                    "layers.0.self_attn.kv_a_proj_with_mqa.weight": "matrix",
+                    "layers.0.self_attn.kv_a_proj_with_mqa.bias": "adamw_no_decay",
+                    "layers.0.self_attn.kv_a_layernorm.weight": "adamw_no_decay",
+                    "layers.0.self_attn.kv_b_proj.weight": "matrix",
+                    "layers.0.self_attn.o_proj.weight": "matrix",
+                    "layers.0.self_attn.o_proj.bias": "adamw_no_decay",
+                    # MoEFFN: router + 3-D routed experts + [1, H] shared gate -> adamw_decay;
+                    # 2-D shared expert projections -> matrix.
+                    "layers.0.mlp.gate.weight": "adamw_decay",
+                    "layers.0.mlp.experts.gate_up_proj": "adamw_decay",
+                    "layers.0.mlp.experts.down_proj": "adamw_decay",
+                    "layers.0.mlp.shared_expert.gate_proj.weight": "matrix",
+                    "layers.0.mlp.shared_expert.up_proj.weight": "matrix",
+                    "layers.0.mlp.shared_expert.down_proj.weight": "matrix",
+                    "layers.0.mlp.shared_expert_gate.weight": "adamw_decay",
+                    # mHC connections: leaf `fn` stays on adamw_decay; 1-D scale/base -> no_decay.
+                    "layers.0.attention_connection.fn": "adamw_decay",
+                    "layers.0.attention_connection.scale": "adamw_no_decay",
+                    "layers.0.attention_connection.base": "adamw_no_decay",
+                    "layers.0.mlp_connection.fn": "adamw_decay",
+                    "layers.0.mlp_connection.scale": "adamw_no_decay",
+                    "layers.0.mlp_connection.base": "adamw_no_decay",
+                    # Layer norms -> adamw_no_decay.
+                    "layers.0.input_layernorm.weight": "adamw_no_decay",
+                    "layers.0.post_attention_layernorm.weight": "adamw_no_decay",
+                }
+                if not pre_from_prev:
+                    expected.update(
+                        {
+                            "residual.head.fn": "adamw_decay",
+                            "residual.head.scale": "adamw_no_decay",
+                            "residual.head.base": "adamw_no_decay",
+                        }
+                    )
+                self.assertEqual(manifest.as_group_map(), expected)
+                self.assertEqual(
+                    [name for name, _ in manifest.high_dim],
+                    [
+                        "layers.0.mlp.experts.gate_up_proj",
+                        "layers.0.mlp.experts.down_proj",
+                    ],
+                )
+                summary = format_partition_manifest(manifest, optimizer_kind="muon")
+                self.assertIn("Stacked/high-dimensional parameters", summary)
+                self.assertIn("layers.0.mlp.experts.gate_up_proj", summary)
+
+        # 2. Real EAGLE4 EagleDecoderStage(attention_fusion=True): eh_proj enters matrix.
+        eagle4_draft = eagle_config(bound=True, target_width=32)
+        eagle4_draft = replace(
+            eagle4_draft,
+            spec_config=replace(
+                eagle4_draft.spec_config,
+                attention_fusion=True,
+                post_mlp_norm=True,
+                norm_output=False,
+            ),
         )
-        summary = format_partition_manifest(manifest, optimizer_kind="muon")
-        self.assertIn("Stacked/high-dimensional parameters", summary)
-        self.assertIn("midlayer.mlp.experts_w1", summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = target_directory(Path(tmp))
+            eagle4_model = initialize_draft(
+                target=TargetWeights(str(target)),
+                draft=eagle4_draft,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                backend="eager",
+            )
+            self.assertIsInstance(eagle4_model.backbone.layers[0], EagleDecoderStage)
+            eagle4_map = classify_muon_parameters(
+                eagle4_model.named_parameters()
+            ).as_group_map()
+            self.assertEqual(eagle4_map["backbone.layers.0.eh_proj.weight"], "matrix")
+            self.assertEqual(
+                eagle4_map["backbone.layers.0.pre_attention_layernorm.weight"],
+                "adamw_no_decay",
+            )
+            self.assertEqual(
+                eagle4_map["backbone.layers.0.post_mlp_layernorm.weight"],
+                "adamw_no_decay",
+            )
+            self.assertEqual(eagle4_map["fusion.fc.weight"], "adamw_decay")
+
+    def test_token_boundaries_degenerate_shapes_and_frozen_weights(self):
+        class _EdgeCases(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Module()])
+                # Substrings inside larger words ("conv", "embed") stay in matrix.
+                self.layers[0].convert_proj = nn.Linear(16, 16, bias=False)
+                # In-layer embedding table stays on aux AdamW.
+                self.layers[0].engram = nn.Module()
+                self.layers[0].engram.embed = nn.Linear(16, 16, bias=False)
+                # Degenerate [1, N] and [N, 1] weights stay on aux AdamW.
+                self.layers[0].row_vec = nn.Linear(16, 1, bias=False)
+                self.layers[0].col_vec = nn.Linear(1, 16, bias=False)
+                # Frozen hidden matrix is skipped altogether.
+                self.layers[0].frozen_proj = nn.Linear(16, 16, bias=False)
+                self.layers[0].frozen_proj.weight.requires_grad_(False)
+
+        manifest = classify_muon_parameters(_EdgeCases().named_parameters())
+        self.assertEqual(
+            manifest.as_group_map(),
+            {
+                "layers.0.convert_proj.weight": "matrix",
+                "layers.0.engram.embed.weight": "adamw_decay",
+                "layers.0.row_vec.weight": "adamw_decay",
+                "layers.0.col_vec.weight": "adamw_decay",
+            },
+        )
 
 
 if __name__ == "__main__":
