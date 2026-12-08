@@ -555,22 +555,6 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no matrix parameter"):
                     build_optimizer(_Blocks(), _preset_spec(kind))
 
-    def test_non_fp32_master_parameters_are_refused_at_construction(self):
-        matrix_bf16 = _TwoMatrixModel()
-        matrix_bf16.backbone.layers[0].q_proj.to(torch.bfloat16)
-        with self.assertRaisesRegex(
-            ValueError,
-            r"FP32 master parameter.*backbone\.layers\.0\.q_proj\.weight",
-        ):
-            build_optimizer(matrix_bf16, _preset_spec("muon"))
-
-        aux_bf16 = _TwoMatrixModel()
-        aux_bf16.fusion.fc.to(torch.bfloat16)
-        with self.assertRaisesRegex(
-            ValueError, r"FP32 master parameter.*fusion\.fc\.weight"
-        ):
-            build_optimizer(aux_bf16, _preset_spec("muon"))
-
     def test_mismatched_local_shard_shape_is_refused_at_construction(self):
         model = _TwoMatrixModel()
         sharded = _MatrixPlacement(shard_group=None, shard_world_size=2, shard_rank=0)
@@ -659,15 +643,20 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             opt_mod._OPTIMIZERS.pop("_test_custom_matrix", None)
 
     def test_non_fp32_masters_fail_fast_at_construction(self):
-        bf16_model = _SyntheticDraftModel().to(torch.bfloat16)
-        with self.assertRaisesRegex(ValueError, "FP32 master"):
-            build_optimizer(bf16_model, _preset_spec("moonlight"))
+        matrix_bf16 = _TwoMatrixModel()
+        matrix_bf16.backbone.layers[0].q_proj.to(torch.bfloat16)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"FP32 master parameter.*backbone\.layers\.0\.q_proj\.weight",
+        ):
+            build_optimizer(matrix_bf16, _preset_spec("muon"))
 
-        mixed = _SyntheticDraftModel()
-        with torch.no_grad():
-            mixed.fusion.fc.bias.data = mixed.fusion.fc.bias.data.to(torch.bfloat16)
-        with self.assertRaisesRegex(ValueError, "FP32 master"):
-            build_optimizer(mixed, _preset_spec("moonlight"))
+        aux_bf16 = _TwoMatrixModel()
+        aux_bf16.fusion.fc.to(torch.bfloat16)
+        with self.assertRaisesRegex(
+            ValueError, r"FP32 master parameter.*fusion\.fc\.weight"
+        ):
+            build_optimizer(aux_bf16, _preset_spec("moonlight"))
 
 
 # ---------------------------------------------------------------------------
@@ -1444,6 +1433,7 @@ def _reference_single_rank_steps(
     model_factory=_SyntheticDraftModel,
     extra: Mapping[str, object] | None = None,
     device: str = "cpu",
+    drop_grad_on_step: Tuple[int, str] | None = None,
 ) -> Dict[str, torch.Tensor]:
     torch.manual_seed(77)
     model = model_factory().to(device)
@@ -1468,6 +1458,14 @@ def _reference_single_rank_steps(
     backend.set_optimizer(opt, scheduler=sched)
     for step in range(num_steps):
         _assign_deterministic_grads(model, step)
+        if drop_grad_on_step is not None and step == drop_grad_on_step[0]:
+            suffix = drop_grad_on_step[1]
+            dropped = False
+            for name, p in model.named_parameters():
+                if name.endswith(suffix):
+                    p.grad = None
+                    dropped = True
+            assert dropped, f"no parameter matched {suffix!r}"
         backend.step()
     return _gather_full_params(model)
 
@@ -1784,38 +1782,11 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
     def test_sharded_uses_cached_schedule_and_handles_partial_none_grad(self):
         for kind in ("muon", "muonh"):
             with self.subTest(kind=kind):
-                torch.manual_seed(77)
-                ref_model = _SyntheticDraftModel()
-                with torch.no_grad():
-                    for p in ref_model.parameters():
-                        if p.requires_grad:
-                            p.copy_(p.to(torch.bfloat16).to(torch.float32))
-                opt_spec = _preset_spec(kind, lr=2e-3, weight_decay=0.02)
-                sched_spec = SchedulerSpec(
-                    kind="cosine", total_steps=10, warmup_ratio=0.2
+                ref = _reference_single_rank_steps(
+                    kind,
+                    num_steps=2,
+                    drop_grad_on_step=(1, "self_attn.q_proj.weight"),
                 )
-                ref_backend = FSDPTrainingBackend(
-                    ParallelConfig(),
-                    optimizer_spec=opt_spec,
-                    scheduler_spec=sched_spec,
-                    max_grad_norm=1e6,
-                )
-                ref_backend.module = ref_model
-                ref_opt = build_optimizer(ref_model, opt_spec)
-                ref_sched = build_lr_scheduler(ref_opt, sched_spec)
-                ref_backend.set_optimizer(ref_opt, scheduler=ref_sched)
-                _assign_deterministic_grads(ref_model, 0)
-                ref_backend.step()
-                _assign_deterministic_grads(ref_model, 1)
-                dropped = False
-                for name, p in ref_model.named_parameters():
-                    if name.endswith("self_attn.q_proj.weight"):
-                        p.grad = None
-                        dropped = True
-                self.assertTrue(dropped)
-                ref_backend.step()
-                ref = _gather_full_params(ref_model)
-
                 reports = spawn_gloo(_sharded_cached_schedule_worker, kind, world=2)
                 for report in reports:
                     self.assertEqual(report["full_inspect_calls"], 0)
