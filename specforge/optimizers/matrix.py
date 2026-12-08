@@ -19,9 +19,25 @@ splits across ranks is refused:
   ``matrix_weight_decay`` is 0 unless set.
 * ``moonlight``: Moonshot's RMS-matched scaling, defaulting ``matrix_lr`` and
   ``matrix_weight_decay`` to the AdamW values.
-* ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback,
+* ``muonh``: MuonH, Muon with the Hyperball Frobenius-sphere pullback,
   persisting each matrix's initial Frobenius radius ``R = ||W0||_F`` in
   ``state[param]["sphere_radius"]``.
+
+Boundary component placement for the ``muon_matrix`` partition (explicit
+contract):
+
+* ``EagleDecoderStage.eh_proj.weight`` (``layers.0.eh_proj.weight``, ``(H, 2H)``)
+  sits inside decoder layer 0 and classifies as ``matrix`` alongside ``q_proj``,
+  whereas top-level ``fusion.fc.weight`` sits outside ``layers.<i>.`` and stays
+  on auxiliary AdamW.
+* ``MoEFFN.shared_expert_gate.weight`` (``(1, H)``) stays on auxiliary AdamW via
+  the ``min(shape) > 1`` degeneracy guard.
+* ``MHCConnection.fn`` stays on auxiliary AdamW via the ``leaf == "weight"``
+  rule.
+* ``MAX_MATRIX_ASPECT_RATIO`` (128) acts as a safety rail against skewed
+  vocabulary-shaped or per-head/stream gate matrices inside ``layers.<i>.``;
+  non-matrix low-aspect-ratio ``nn.Linear`` layers inside future decoder blocks
+  should be excluded explicitly when added.
 """
 
 from __future__ import annotations
@@ -34,15 +50,20 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.tensor import DTensor, Replicate, Shard
+
+# Internal PyTorch functional AdamW helper; coupled to the pinned torch version
+# in pyproject.toml (verify signature on PyTorch upgrades).
 from torch.optim.adamw import adamw as _functional_adamw
 
+from specforge.optimizers.common import is_no_decay_1d, local_tensor
 from specforge.training.contracts import OptimizerSpec
 from specforge.utils import print_on_rank0
 
 logger = logging.getLogger(__name__)
 
 #: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
-MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon", "muonH")
+MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon", "muonh")
 
 #: The LR scaling rule each orthogonal-update preset fixes.
 _ADJUST_LR_FN_BY_PRESET: Dict[str, str] = {
@@ -71,41 +92,29 @@ _COMMON_EXTRA_KEYS = frozenset(
         "ns_dtype",
     }
 )
+_MUONH_EXTRA_KEYS = _COMMON_EXTRA_KEYS - frozenset({"matrix_weight_decay"})
 
-# Path segments that always stay on auxiliary AdamW even if a parameter is 2-D
-# inside a decoder block (e.g. zero-initialized conv kernel_projection, MoE
-# routers, norms, embeddings, output heads, and recurrent heads).
+# Exact path segments inside a decoder block (`layers.<i>.`) that always stay
+# on auxiliary AdamW even when a parameter is a 2-D `weight` (e.g. MoE
+# TopKRouter `mlp.gate.weight` and zero-initialized conv `kernel_projection`).
 _EXCLUDED_EXACT_SEGMENTS = frozenset(
     {
-        "attention_conv",
-        "candidate_selector",
-        "classifier",
-        "confidence_head",
-        "embed_proj",
-        "embed_tokens",
         "gate",
-        "gru_head",
-        "hidden_projection",
         "kernel_projection",
-        "lm_head",
-        "markov_head",
-        "mlp_conv",
-        "prefix_gru",
-        "score",
     }
 )
 
+# Underscore-delimited tokens inside `layers.<i>.` that always stay on
+# auxiliary AdamW (sublayer convolutions, in-layer codebooks, recurrent cells).
+# Token prefix `"embed"` is also excluded for in-layer conditional memory /
+# N-gram embedding tables.
 _EXCLUDED_PATH_TOKENS = frozenset(
     {
-        "bias",
         "codebook",
         "conv",
         "gru",
-        "norm",
     }
 )
-
-_WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "module"})
 
 #: A hidden matrix whose longer side is more than this many times its shorter
 #: one stays on AdamW. Such a matrix is vocabulary-shaped: per step its gradient
@@ -113,13 +122,6 @@ _WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "module"})
 #: lifts the others to the same size. Low-rank projections (up to about 64:1
 #: for MLA) are well below it.
 MAX_MATRIX_ASPECT_RATIO: int = 128
-
-
-def _local_tensor(tensor: Any) -> Any:
-    """Return this rank's local shard of a DTensor, or ``tensor`` itself."""
-    from torch.distributed.tensor import DTensor
-
-    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
 def _is_real_number(value: Any) -> bool:
@@ -156,7 +158,7 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
 
     Raises:
         ValueError: Unknown preset, unsupported option key, missing required
-            ``matrix_lr``, non-zero ``matrix_weight_decay`` on ``muonH``,
+            ``matrix_lr``, ``matrix_weight_decay`` on ``muonh``,
             incompatible ``param_group_policy`` or ``offload_master``, or
             out-of-range numeric hyperparameters.
     """
@@ -170,22 +172,29 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
             f"optimizer={kind!r} does not support optimizer_cpu_offload=True; "
             "Newton-Schulz orthogonalization requires parameters on the training device"
         )
-    if spec.param_group_policy == "no_decay_1d":
+    if spec.param_group_policy not in ("default", "muon_matrix"):
         raise ValueError(
-            f"optimizer={kind!r} does not accept param_group_policy='no_decay_1d'; "
-            "use 'muon_matrix' (or omit it to default to 'muon_matrix'), which "
-            "already applies no_decay_1d to auxiliary AdamW parameters"
+            f"optimizer={kind!r} does not accept "
+            f"param_group_policy={spec.param_group_policy!r}; use 'muon_matrix' "
+            "(or omit it to default to 'muon_matrix'), which already applies "
+            "no_decay_1d to auxiliary AdamW parameters"
         )
 
     extra = dict(spec.extra)
-    unknown = sorted(set(extra) - _COMMON_EXTRA_KEYS)
+    allowed_keys = _MUONH_EXTRA_KEYS if kind == "muonh" else _COMMON_EXTRA_KEYS
+    unknown = sorted(set(extra) - allowed_keys)
     if unknown:
+        hint = (
+            " (muonh has no weight-decay term and does not accept matrix_weight_decay)"
+            if kind == "muonh" and "matrix_weight_decay" in unknown
+            else ""
+        )
         raise ValueError(
             f"{kind} optimizer received unknown optimizer_options {unknown}; "
-            f"allowed={sorted(_COMMON_EXTRA_KEYS)}"
+            f"allowed={sorted(allowed_keys)}{hint}"
         )
 
-    # matrix_lr: required for muon and muonH (step scale differs by ~9-23x
+    # matrix_lr: required for muon and muonh (step scale differs by ~9-23x
     # from AdamW); moonlight matches AdamW RMS so it defaults to spec.lr.
     if "matrix_lr" in extra and extra["matrix_lr"] is not None:
         raw_matrix_lr = extra["matrix_lr"]
@@ -195,7 +204,7 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
                 f"got {raw_matrix_lr!r}"
             )
         matrix_lr = float(raw_matrix_lr)
-    elif kind in ("muon", "muonH"):
+    elif kind in ("muon", "muonh"):
         raise ValueError(
             f"optimizer={kind!r} requires training.optimizer_options.matrix_lr "
             "(no default, because matrix LR scale differs substantially from AdamW LR)"
@@ -203,32 +212,21 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
     else:
         matrix_lr = float(spec.lr)
 
-    # matrix_weight_decay: muonH has no weight decay term and refuses non-zero.
-    if kind == "muonH":
-        if "matrix_weight_decay" in extra and extra["matrix_weight_decay"] is not None:
-            raw_mwd = extra["matrix_weight_decay"]
-            if not _is_real_number(raw_mwd) or float(raw_mwd) != 0.0:
-                raise ValueError(
-                    "optimizer='muonH' fixes matrix_weight_decay=0.0 because "
-                    "its Hyperball update has no weight-decay term; "
-                    f"got matrix_weight_decay={raw_mwd!r}"
-                )
+    # matrix_weight_decay: muonh has no weight-decay term (and rejects the key above).
+    if kind == "muonh":
         matrix_weight_decay = 0.0
-    else:
-        if "matrix_weight_decay" in extra and extra["matrix_weight_decay"] is not None:
-            raw_mwd = extra["matrix_weight_decay"]
-            if not _is_real_number(raw_mwd) or float(raw_mwd) < 0.0:
-                raise ValueError(
-                    f"{kind} optimizer_options.matrix_weight_decay must be a "
-                    f"non-negative finite float, got {raw_mwd!r}"
-                )
-            matrix_weight_decay = float(raw_mwd)
-        else:
-            # moonlight matches AdamW's update size, so it shares AdamW's decay;
-            # muon's rate is on another scale and decays only when asked to.
-            matrix_weight_decay = (
-                float(spec.weight_decay) if kind == "moonlight" else 0.0
+    elif "matrix_weight_decay" in extra and extra["matrix_weight_decay"] is not None:
+        raw_mwd = extra["matrix_weight_decay"]
+        if not _is_real_number(raw_mwd) or float(raw_mwd) < 0.0:
+            raise ValueError(
+                f"{kind} optimizer_options.matrix_weight_decay must be a "
+                f"non-negative finite float, got {raw_mwd!r}"
             )
+        matrix_weight_decay = float(raw_mwd)
+    else:
+        # moonlight matches AdamW's update size, so it shares AdamW's decay;
+        # muon's rate is on another scale and decays only when asked to.
+        matrix_weight_decay = float(spec.weight_decay) if kind == "moonlight" else 0.0
 
     raw_momentum = extra.get("momentum", DEFAULT_MOMENTUM)
     if not _is_real_number(raw_momentum) or not (0.0 <= float(raw_momentum) < 1.0):
@@ -246,9 +244,9 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
     nesterov = raw_nesterov
 
     raw_ns_steps = extra.get("ns_steps", DEFAULT_NS_STEPS)
-    if not _is_strict_int(raw_ns_steps) or not (1 <= raw_ns_steps < 100):
+    if not _is_strict_int(raw_ns_steps) or raw_ns_steps < 1:
         raise ValueError(
-            f"{kind} optimizer_options.ns_steps must be an int in [1, 99], "
+            f"{kind} optimizer_options.ns_steps must be a positive int, "
             f"got {raw_ns_steps!r}"
         )
     ns_steps = int(raw_ns_steps)
@@ -288,8 +286,9 @@ class MatrixParameterManifest:
     matrix: Tuple[Tuple[str, Tuple[int, ...]], ...]
     adamw_decay: Tuple[Tuple[str, Tuple[int, ...]], ...]
     adamw_no_decay: Tuple[Tuple[str, Tuple[int, ...]], ...]
-    #: Listed for the startup summary; each is also in ``adamw_decay``.
+    #: Listed for the startup summary; each is also in an auxiliary AdamW bucket.
     high_dim: Tuple[Tuple[str, Tuple[int, ...]], ...]
+    #: Listed for the startup summary; each is also in ``adamw_decay``.
     skewed: Tuple[Tuple[str, Tuple[int, ...]], ...]
 
     def as_group_map(self) -> Dict[str, str]:
@@ -304,17 +303,9 @@ class MatrixParameterManifest:
         return mapping
 
 
-def _clean_path_parts(name: str) -> Tuple[str, ...]:
-    return tuple(
-        part for part in name.split(".") if part and part not in _WRAPPER_SEGMENTS
-    )
-
-
 def _in_decoder_block(module_parts: Sequence[str]) -> bool:
-    """Return True if a parameter belongs inside a decoder layer block."""
+    """Return True if a parameter belongs inside a ``layers.<i>.`` decoder block."""
     for idx, part in enumerate(module_parts):
-        if part == "midlayer":
-            return True
         if (
             part == "layers"
             and idx + 1 < len(module_parts)
@@ -327,14 +318,10 @@ def _in_decoder_block(module_parts: Sequence[str]) -> bool:
 def _is_excluded_matrix_path(parts: Sequence[str]) -> bool:
     for part in parts:
         lower = part.lower()
-        if lower in _EXCLUDED_EXACT_SEGMENTS or lower.startswith("markov_"):
+        if lower in _EXCLUDED_EXACT_SEGMENTS:
             return True
         for token in lower.split("_"):
-            if token in _EXCLUDED_PATH_TOKENS:
-                return True
-            if token.endswith("norm") or token.startswith("embed"):
-                return True
-            if token.startswith("conv") and token[4:5].isdigit():
+            if token in _EXCLUDED_PATH_TOKENS or token.startswith("embed"):
                 return True
     return False
 
@@ -343,30 +330,22 @@ def _is_skewed(shape: Sequence[int]) -> bool:
     return max(shape) > MAX_MATRIX_ASPECT_RATIO * min(shape)
 
 
-def _is_hidden_matrix(
-    name: str,
-    param: torch.Tensor,
-    *,
-    ndim: Optional[int] = None,
-) -> bool:
-    """Whether ``(name, param)`` is a hidden weight matrix, whatever its shape.
+def _is_hidden_matrix(name: str, param: torch.Tensor) -> bool:
+    """Whether a trainable ``(name, param)`` is a hidden weight matrix.
 
     It is one only when ALL of the following hold:
-    1. It is trainable (``requires_grad=True``), logically 2-D, and non-degenerate
-       (``min(param.shape) > 1``).
-    2. Its leaf attribute name is ``weight`` (excludes biases, GRU packed weights,
-       codebooks, conv base kernels, mHC ``fn`` projections, and learned masks).
-    3. It lives inside a decoder block (``layers.<i>.`` or ``midlayer.``).
-    4. No component of its path matches the exclusion list (embeddings, LM head,
-       conv/kernel projections, MoE routers, Markov/confidence/GRU heads, norms,
-       biases, classifiers, scores).
+    1. It is 2-D and non-degenerate (``min(param.shape) > 1``).
+    2. Its leaf attribute name is ``weight`` (excludes biases, GRU packed
+       weights, codebooks, conv base kernels, mHC ``fn`` projections, and
+       learned masks).
+    3. It lives inside a decoder block (``layers.<i>.``).
+    4. No component of its path matches the in-layer exclusion rules (MoE
+       router ``gate``, sublayer ``conv`` / ``kernel_projection``, in-layer
+       ``embed*`` / ``codebook`` / ``gru`` modules).
     """
-    if not param.requires_grad:
+    if param.ndim != 2 or min(param.shape) <= 1:
         return False
-    effective_ndim = param.ndim if ndim is None else ndim
-    if effective_ndim != 2 or param.ndim != 2 or min(param.shape) <= 1:
-        return False
-    parts = _clean_path_parts(name)
+    parts = tuple(part for part in name.split(".") if part)
     if len(parts) < 2:
         return False
     module_parts, leaf = parts[:-1], parts[-1]
@@ -381,10 +360,12 @@ def _is_hidden_matrix(
 
 def classify_muon_parameters(
     named_params: Iterable[Tuple[str, nn.Parameter]],
-    *,
-    param_ndims: Optional[Mapping[int, int]] = None,
 ) -> MatrixParameterManifest:
-    """Classify trainable ``(name, param)`` pairs under the ``muon_matrix`` policy."""
+    """Classify trainable ``(name, param)`` pairs under the ``muon_matrix`` policy.
+
+    Expects unflattened FSDP2/plain tensors whose ``param.ndim`` and
+    ``param.shape`` reflect the parameter's logical dimensions.
+    """
     matrix: List[Tuple[str, Tuple[int, ...]]] = []
     adamw_decay: List[Tuple[str, Tuple[int, ...]]] = []
     adamw_no_decay: List[Tuple[str, Tuple[int, ...]]] = []
@@ -394,23 +375,19 @@ def classify_muon_parameters(
     for name, param in named_params:
         if not param.requires_grad:
             continue
-        ndim = (
-            param_ndims.get(id(param), param.ndim)
-            if param_ndims is not None
-            else param.ndim
-        )
+        ndim = param.ndim
         shape = tuple(int(dim) for dim in param.shape)
-        if _is_hidden_matrix(name, param, ndim=ndim):
+        if _is_hidden_matrix(name, param):
             if not _is_skewed(shape):
                 matrix.append((name, shape))
                 continue
             skewed.append((name, shape))
         if ndim > 2:
             high_dim.append((name, shape))
-        if ndim >= 2 and not name.endswith(".bias") and name != "bias":
-            adamw_decay.append((name, shape))
-        else:
+        if is_no_decay_1d(name, ndim):
             adamw_no_decay.append((name, shape))
+        else:
+            adamw_decay.append((name, shape))
 
     return MatrixParameterManifest(
         matrix=tuple(matrix),
@@ -478,7 +455,19 @@ def muon_matrix_param_groups(
     no_decay_params: List[nn.Parameter] = []
     no_decay_names: List[str] = []
 
-    manifest = classify_muon_parameters(named_params, param_ndims=param_ndims)
+    if param_ndims is not None:
+        for name, param in named_params:
+            if (
+                param.requires_grad
+                and param_ndims.get(id(param), param.ndim) != param.ndim
+            ):
+                raise ValueError(
+                    f"param_group_policy='muon_matrix' requires unflattened FSDP2 "
+                    f"parameters; {name!r} was flattened from "
+                    f"{param_ndims[id(param)]}-D to {param.ndim}-D"
+                )
+
+    manifest = classify_muon_parameters(named_params)
     group_map = manifest.as_group_map()
 
     for name, param in named_params:
@@ -495,18 +484,18 @@ def muon_matrix_param_groups(
             no_decay_params.append(param)
             no_decay_names.append(name)
 
+    if not matrix_params:
+        raise ValueError(
+            f"optimizer={cfg.kind!r} found no matrix parameter: muon_matrix takes "
+            "2-D hidden weights inside layers.<i>., and none of this "
+            "model's trainable parameters is one. Every parameter would train "
+            "with AdamW; use optimizer='adamw'."
+        )
     summary = format_partition_manifest(manifest, optimizer_kind=cfg.kind)
     if dist.is_available() and dist.is_initialized():
         print_on_rank0(summary)
     else:
         logger.info("%s", summary)
-    if not matrix_params:
-        raise ValueError(
-            f"optimizer={cfg.kind!r} found no matrix parameter: muon_matrix takes "
-            "2-D hidden weights inside layers.<i>. or midlayer., and none of this "
-            "model's trainable parameters is one. Every parameter would train "
-            "with AdamW; use optimizer='adamw'."
-        )
 
     groups: List[Dict[str, Any]] = [
         {
@@ -599,8 +588,6 @@ def _reject_sharded_placement(param: torch.Tensor, name: str) -> None:
     Newton-Schulz needs the whole matrix, and under ``SHARD_GRAD_OP`` or
     ``FULL_SHARD`` on more than one rank no rank holds it.
     """
-    from torch.distributed.tensor import DTensor, Replicate, Shard
-
     if not isinstance(param, DTensor):
         return
     mesh = param.device_mesh
@@ -631,7 +618,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
       master weights, FP32 gradients, FP32 momentum/Nesterov blending,
       configurable-dtype Newton-Schulz orthogonalization (BF16 default,
       ``ns_dtype="float32"`` optional), FP32 decoupled weight decay / writeback,
-      and (for ``muonH``) FP32 Hyperball Frobenius-sphere pullback.
+      and (for ``muonh``) FP32 Hyperball Frobenius-sphere pullback.
     * Auxiliary groups (``is_matrix=False``) update all remaining trainable
       parameters with FP32 AdamW (using fused CUDA kernels on CUDA tensors).
 
@@ -683,14 +670,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         }
         super().__init__(cleaned_groups, defaults)
 
-        # Validate matrix parameter shapes and muonH zero weight decay.
+        # Validate parameter dtypes, matrix shapes, and placements fail-fast.
         for g_idx, group in enumerate(self.param_groups):
             if group["is_matrix"]:
-                if group["kind"] == "muonH" and group["weight_decay"] != 0.0:
-                    raise ValueError(
-                        "muonH / hyperball matrix group requires weight_decay=0.0, "
-                        f"got {group['weight_decay']!r}"
-                    )
                 for p_idx, p in enumerate(group["params"]):
                     self._param_names.setdefault(
                         id(p), f"matrix_group{g_idx}_param{p_idx}"
@@ -709,12 +691,24 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         raise ValueError(
                             f"matrix parameter {self._param_name(p)!r} cannot be complex"
                         )
+                    p_local = local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
                     _reject_sharded_placement(p, self._param_name(p))
             else:
                 for p_idx, p in enumerate(group["params"]):
                     self._param_names.setdefault(
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
+                    p_local = local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
 
         initial_rates = self.group_learning_rates()
         self._emit_group_lrs = (
@@ -742,7 +736,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         ]
         if fused is None:
             resolved_fused = bool(
-                aux_params and all(_local_tensor(p).is_cuda for p in aux_params)
+                aux_params and all(local_tensor(p).is_cuda for p in aux_params)
             )
         else:
             resolved_fused = bool(fused)
@@ -753,7 +747,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     state = self.state.get(p)
                     if state and isinstance(state.get("sphere_radius"), torch.Tensor):
                         state["sphere_radius"] = state["sphere_radius"].to(
-                            device=_local_tensor(p).device,
+                            device=local_tensor(p).device,
                             dtype=torch.float32,
                         )
             else:
@@ -763,7 +757,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     if state and isinstance(state.get("step"), torch.Tensor):
                         state["step"] = (
                             state["step"].to(
-                                device=_local_tensor(p).device, dtype=torch.float32
+                                device=local_tensor(p).device, dtype=torch.float32
                             )
                             if resolved_fused
                             else state["step"].to(device="cpu", dtype=torch.float32)
@@ -790,29 +784,19 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         params: Sequence[torch.Tensor],
     ) -> List[torch.Tensor]:
         """Return FP32 0-D ``sphere_radius`` tensors, initializing any missing ones."""
-        missing_indices: List[int] = []
-        for idx, p in enumerate(params):
-            state = self.state[p]
-            if "sphere_radius" not in state:
-                missing_indices.append(idx)
-            else:
-                radius = state["sphere_radius"]
-                local_dev = _local_tensor(p).device
-                if radius.device != local_dev or radius.dtype != torch.float32:
-                    state["sphere_radius"] = radius.to(
-                        device=local_dev, dtype=torch.float32
-                    )
-
+        missing_indices = [
+            idx for idx, p in enumerate(params) if "sphere_radius" not in self.state[p]
+        ]
         if missing_indices:
-            device = _local_tensor(params[missing_indices[0]]).device
+            device = local_tensor(params[missing_indices[0]]).device
             local_sqs = [
-                _local_tensor(params[idx]).float().square().sum().to(device)
+                local_tensor(params[idx]).float().square().sum().to(device)
                 for idx in missing_indices
             ]
             init_norms = torch.stack(local_sqs).sqrt()
 
             # One host check on step 0 initialization only: never silently freeze
-            # a zero-initialized parameter under muonH.
+            # a zero-initialized parameter under muonh.
             valid_mask = (init_norms > 0.0) & torch.isfinite(init_norms)
             if not bool(valid_mask.all().item()):
                 bad_pos = (~valid_mask).nonzero(as_tuple=False).reshape(-1).tolist()
@@ -822,13 +806,13 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     for pos in bad_pos
                 ]
                 raise ValueError(
-                    "muonH requires strictly positive finite initial norm; "
+                    "muonh requires strictly positive finite initial norm; "
                     f"invalid parameters: {', '.join(bad_details)}"
                 )
 
             for pos, idx in enumerate(missing_indices):
                 p = params[idx]
-                p_local = _local_tensor(p)
+                p_local = local_tensor(p)
                 radius = init_norms[pos].to(device=p_local.device, dtype=torch.float32)
                 self.state[p]["sphere_radius"] = radius.clone()
 
@@ -838,20 +822,14 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         self, group: Dict[str, Any], param: torch.Tensor
     ) -> torch.Tensor:
         """Advance ``param``'s FP32 momentum; return this rank's FP32 update rows."""
-        p_local = _local_tensor(param)
-        if p_local.dtype != torch.float32:
-            raise ValueError(
-                f"HybridMatrixOptimizer requires FP32 master parameter for "
-                f"{self._param_name(param)!r}, got {p_local.dtype}"
-            )
-        grad = _local_tensor(param.grad)
+        grad = local_tensor(param.grad)
         grad_fp32 = grad if grad.dtype == torch.float32 else grad.to(torch.float32)
         state = self.state[param]
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros_like(
                 param, dtype=torch.float32, memory_format=torch.preserve_format
             )
-        buf = _local_tensor(state["momentum_buffer"])
+        buf = local_tensor(state["momentum_buffer"])
         momentum = float(group["momentum"])
         buf.lerp_(grad_fp32, 1.0 - momentum)
         return grad_fp32.lerp(buf, momentum) if group["nesterov"] else buf
@@ -872,7 +850,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Decoupled weight decay, then the orthogonalized step, on FP32 rows."""
         lr = float(group["lr"])
         weight_decay = float(group["weight_decay"])
-        p_local = _local_tensor(param)
+        p_local = local_tensor(param)
         if weight_decay != 0.0:
             p_local.mul_(1.0 - lr * weight_decay)
         adjusted_lr = adjust_matrix_lr(
@@ -884,20 +862,21 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
     def _unit_direction(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
         """The orthogonalized update scaled to unit Frobenius norm, in FP32."""
         ortho = HybridMatrixOptimizer._orthogonalize(group, update).to(torch.float32)
-        return ortho / (ortho.norm() + DEFAULT_NS_EPS)
+        return ortho / ortho.norm().clamp(min=DEFAULT_NS_EPS)
 
     def _step_whole_matrices(
         self, group: Dict[str, Any], params: Sequence[torch.Tensor]
     ) -> None:
         """Update matrices this rank holds whole: orthogonalize and apply locally."""
-        if group["kind"] == "muonH":
+        if group["kind"] == "muonh":
             lr = float(group["lr"])
             radii = self._ensure_sphere_radii(params)
             for p, radius in zip(params, radii):
                 direction = self._unit_direction(group, self._momentum_update(group, p))
-                p_local = _local_tensor(p)
-                p_local.add_(direction * (-lr * radius))
-                p_local.mul_(radius / (p_local.norm() + DEFAULT_NS_EPS))
+                p_local = local_tensor(p)
+                direction.mul_(-lr * radius)
+                p_local.add_(direction)
+                p_local.mul_(radius / p_local.norm().clamp(min=DEFAULT_NS_EPS))
             return
         for p in params:
             update = self._momentum_update(group, p)
@@ -933,7 +912,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 )
 
         non_empty_locals = [
-            _local_tensor(p) for p in active_params if _local_tensor(p).numel() > 0
+            local_tensor(p) for p in active_params if local_tensor(p).numel() > 0
         ]
         can_fuse = bool(
             use_fused and non_empty_locals and all(t.is_cuda for t in non_empty_locals)
@@ -946,14 +925,12 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         state_steps: List[torch.Tensor] = []
 
         for p in active_params:
-            p_local = _local_tensor(p)
-            g_local = _local_tensor(p.grad)
+            p_local = local_tensor(p)
+            g_local = local_tensor(p.grad)
             state = self.state[p]
-            expected_step_dev = p_local.device if can_fuse else torch.device("cpu")
             if len(state) == 0:
-                state["step"] = torch.zeros(
-                    (), dtype=torch.float32, device=expected_step_dev
-                )
+                step_device = p_local.device if can_fuse else torch.device("cpu")
+                state["step"] = torch.zeros((), dtype=torch.float32, device=step_device)
                 state["exp_avg"] = torch.zeros_like(
                     p, dtype=torch.float32, memory_format=torch.preserve_format
                 )
@@ -967,22 +944,13 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 state["step"].add_(1.0)
                 continue
 
-            if p_local.dtype != torch.float32:
-                raise ValueError(
-                    f"HybridMatrixOptimizer requires FP32 master parameter for "
-                    f"{self._param_name(p)!r}, got {p_local.dtype}"
-                )
-            if state["step"].device != expected_step_dev:
-                state["step"] = state["step"].to(
-                    device=expected_step_dev, dtype=torch.float32
-                )
             grad_fp32 = (
                 g_local if g_local.dtype == torch.float32 else g_local.to(torch.float32)
             )
             params_local.append(p_local)
             grads_local.append(grad_fp32)
-            exp_avgs_local.append(_local_tensor(state["exp_avg"]))
-            exp_avg_sqs_local.append(_local_tensor(state["exp_avg_sq"]))
+            exp_avgs_local.append(local_tensor(state["exp_avg"]))
+            exp_avg_sqs_local.append(local_tensor(state["exp_avg_sq"]))
             state_steps.append(state["step"])
 
         if not params_local:
@@ -1031,5 +999,5 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
 def build_matrix_optimizer(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> HybridMatrixOptimizer:
-    """Registry builder for ``muon``, ``moonlight``, and ``muonH``."""
+    """Registry builder for ``muon``, ``moonlight``, and ``muonh``."""
     return HybridMatrixOptimizer(param_groups, resolve_matrix_optimizer_config(spec))
