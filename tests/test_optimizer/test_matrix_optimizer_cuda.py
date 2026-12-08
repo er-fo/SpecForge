@@ -23,7 +23,7 @@ CI_TIER = "multi_gpu"
 
 _FSDP2_BF16 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.bfloat16)
 _CUDA_SHARDINGS = ("NO_SHARD", "SHARD_GRAD_OP", "FULL_SHARD")
-_CUDA_KINDS = ("muon", "moonlight", "muonH")
+_CUDA_KINDS = ("muon", "moonlight", "muonh")
 
 
 def _cuda_parity_worker(rank: int, world_size: int, _out_dir: str):
@@ -88,7 +88,7 @@ class FSDP2MatrixOptimizerCudaTest(unittest.TestCase):
                         self.assertTrue(all(report["aux_fused"]))
                         for name, ref_tensor in references[kind].items():
                             got_tensor = report["params"][name]
-                            if kind == "muonH" and sharding != "NO_SHARD":
+                            if kind == "muonh" and sharding != "NO_SHARD":
                                 # The pullback norm is summed in rank order.
                                 self.assertTrue(
                                     torch.allclose(
