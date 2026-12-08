@@ -62,14 +62,35 @@ from specforge.utils import print_on_rank0
 
 logger = logging.getLogger(__name__)
 
-#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
-MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon", "muonh")
 
-#: The LR scaling rule each orthogonal-update preset fixes.
-_ADJUST_LR_FN_BY_PRESET: Dict[str, str] = {
-    "moonlight": "match_rms_adamw",
-    "muon": "original",
+@dataclass(frozen=True)
+class _MatrixPreset:
+    """Declarative defaults and rules for one built-in matrix optimizer preset."""
+
+    require_matrix_lr: bool
+    allow_matrix_weight_decay: bool = True
+    inherit_adamw_weight_decay: bool = False
+    adjust_lr_fn: Optional[str] = None
+
+
+_MATRIX_PRESETS: Dict[str, _MatrixPreset] = {
+    "moonlight": _MatrixPreset(
+        require_matrix_lr=False,
+        inherit_adamw_weight_decay=True,
+        adjust_lr_fn="match_rms_adamw",
+    ),
+    "muon": _MatrixPreset(
+        require_matrix_lr=True,
+        adjust_lr_fn="original",
+    ),
+    "muonh": _MatrixPreset(
+        require_matrix_lr=True,
+        allow_matrix_weight_decay=False,
+    ),
 }
+
+#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
+MATRIX_OPTIMIZERS: Tuple[str, ...] = tuple(_MATRIX_PRESETS)
 
 #: Quintic Newton-Schulz coefficients matching ``torch.optim.Muon``.
 DEFAULT_NS_COEFFICIENTS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -92,7 +113,6 @@ _COMMON_EXTRA_KEYS = frozenset(
         "ns_dtype",
     }
 )
-_MUONH_EXTRA_KEYS = _COMMON_EXTRA_KEYS - frozenset({"matrix_weight_decay"})
 
 # Exact path segments inside a decoder block (`layers.<i>.`) that always stay
 # on auxiliary AdamW even when a parameter is a 2-D `weight` (e.g. MoE
@@ -124,16 +144,29 @@ _EXCLUDED_PATH_TOKENS = frozenset(
 MAX_MATRIX_ASPECT_RATIO: int = 128
 
 
-def _is_real_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
-
-
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _parse_finite_float(
+    kind: str,
+    name: str,
+    value: Any,
+    *,
+    min_val: float = 0.0,
+    strict_min: bool = False,
+    max_val: Optional[float] = None,
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise ValueError(
+            f"{kind} optimizer_options.{name} must be a finite float, got {value!r}"
+        )
+    parsed = float(value)
+    if (parsed <= min_val if strict_min else parsed < min_val) or (
+        max_val is not None and parsed >= max_val
+    ):
+        raise ValueError(f"{kind} optimizer_options.{name} is out of range: {value!r}")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -154,16 +187,10 @@ class MatrixOptimizerConfig:
 
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
-    """Validate and resolve a matrix optimizer :class:`OptimizerSpec`.
-
-    Raises:
-        ValueError: Unknown preset, unsupported option key, missing required
-            ``matrix_lr``, ``matrix_weight_decay`` on ``muonh``,
-            incompatible ``param_group_policy`` or ``offload_master``, or
-            out-of-range numeric hyperparameters.
-    """
+    """Validate and resolve a matrix optimizer :class:`OptimizerSpec`."""
     kind = spec.kind
-    if kind not in MATRIX_OPTIMIZERS:
+    preset = _MATRIX_PRESETS.get(kind)
+    if preset is None:
         raise ValueError(
             f"unsupported matrix optimizer={kind!r}; expected one of {list(MATRIX_OPTIMIZERS)}"
         )
@@ -181,12 +208,16 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         )
 
     extra = dict(spec.extra)
-    allowed_keys = _MUONH_EXTRA_KEYS if kind == "muonh" else _COMMON_EXTRA_KEYS
+    allowed_keys = (
+        _COMMON_EXTRA_KEYS
+        if preset.allow_matrix_weight_decay
+        else _COMMON_EXTRA_KEYS - frozenset({"matrix_weight_decay"})
+    )
     unknown = sorted(set(extra) - allowed_keys)
     if unknown:
         hint = (
-            " (muonh has no weight-decay term and does not accept matrix_weight_decay)"
-            if kind == "muonh" and "matrix_weight_decay" in unknown
+            f" ({kind} has no weight-decay term and does not accept matrix_weight_decay)"
+            if not preset.allow_matrix_weight_decay and "matrix_weight_decay" in unknown
             else ""
         )
         raise ValueError(
@@ -194,17 +225,12 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
             f"allowed={sorted(allowed_keys)}{hint}"
         )
 
-    # matrix_lr: required for muon and muonh (step scale differs by ~9-23x
-    # from AdamW); moonlight matches AdamW RMS so it defaults to spec.lr.
-    if "matrix_lr" in extra and extra["matrix_lr"] is not None:
-        raw_matrix_lr = extra["matrix_lr"]
-        if not _is_real_number(raw_matrix_lr) or float(raw_matrix_lr) <= 0.0:
-            raise ValueError(
-                f"{kind} optimizer_options.matrix_lr must be a positive finite float, "
-                f"got {raw_matrix_lr!r}"
-            )
-        matrix_lr = float(raw_matrix_lr)
-    elif kind in ("muon", "muonh"):
+    raw_matrix_lr = extra.get("matrix_lr")
+    if raw_matrix_lr is not None:
+        matrix_lr = _parse_finite_float(
+            kind, "matrix_lr", raw_matrix_lr, min_val=0.0, strict_min=True
+        )
+    elif preset.require_matrix_lr:
         raise ValueError(
             f"optimizer={kind!r} requires training.optimizer_options.matrix_lr "
             "(no default, because matrix LR scale differs substantially from AdamW LR)"
@@ -212,52 +238,42 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
     else:
         matrix_lr = float(spec.lr)
 
-    # matrix_weight_decay: muonh has no weight-decay term (and rejects the key above).
-    if kind == "muonh":
-        matrix_weight_decay = 0.0
-    elif "matrix_weight_decay" in extra and extra["matrix_weight_decay"] is not None:
-        raw_mwd = extra["matrix_weight_decay"]
-        if not _is_real_number(raw_mwd) or float(raw_mwd) < 0.0:
-            raise ValueError(
-                f"{kind} optimizer_options.matrix_weight_decay must be a "
-                f"non-negative finite float, got {raw_mwd!r}"
-            )
-        matrix_weight_decay = float(raw_mwd)
+    raw_mwd = extra.get("matrix_weight_decay")
+    if raw_mwd is not None:
+        matrix_weight_decay = _parse_finite_float(
+            kind, "matrix_weight_decay", raw_mwd, min_val=0.0
+        )
+    elif preset.inherit_adamw_weight_decay:
+        matrix_weight_decay = float(spec.weight_decay)
     else:
-        # moonlight matches AdamW's update size, so it shares AdamW's decay;
-        # muon's rate is on another scale and decays only when asked to.
-        matrix_weight_decay = float(spec.weight_decay) if kind == "moonlight" else 0.0
+        matrix_weight_decay = 0.0
 
-    raw_momentum = extra.get("momentum", DEFAULT_MOMENTUM)
-    if not _is_real_number(raw_momentum) or not (0.0 <= float(raw_momentum) < 1.0):
+    momentum = _parse_finite_float(
+        kind,
+        "momentum",
+        extra.get("momentum", DEFAULT_MOMENTUM),
+        min_val=0.0,
+        max_val=1.0,
+    )
+
+    nesterov = extra.get("nesterov", True)
+    if not isinstance(nesterov, bool):
         raise ValueError(
-            f"{kind} optimizer_options.momentum must be in [0.0, 1.0), "
-            f"got {raw_momentum!r}"
+            f"{kind} optimizer_options.nesterov must be a bool, got {nesterov!r}"
         )
-    momentum = float(raw_momentum)
 
-    raw_nesterov = extra.get("nesterov", True)
-    if not isinstance(raw_nesterov, bool):
+    ns_steps = extra.get("ns_steps", DEFAULT_NS_STEPS)
+    if isinstance(ns_steps, bool) or not isinstance(ns_steps, int) or ns_steps < 1:
         raise ValueError(
-            f"{kind} optimizer_options.nesterov must be a bool, got {raw_nesterov!r}"
+            f"{kind} optimizer_options.ns_steps must be a positive int, got {ns_steps!r}"
         )
-    nesterov = raw_nesterov
 
-    raw_ns_steps = extra.get("ns_steps", DEFAULT_NS_STEPS)
-    if not _is_strict_int(raw_ns_steps) or raw_ns_steps < 1:
-        raise ValueError(
-            f"{kind} optimizer_options.ns_steps must be a positive int, "
-            f"got {raw_ns_steps!r}"
-        )
-    ns_steps = int(raw_ns_steps)
-
-    raw_ns_dtype = extra.get("ns_dtype", "bfloat16")
-    if not isinstance(raw_ns_dtype, str) or raw_ns_dtype not in _NS_DTYPE_BY_NAME:
+    ns_dtype_name = extra.get("ns_dtype", "bfloat16")
+    if not isinstance(ns_dtype_name, str) or ns_dtype_name not in _NS_DTYPE_BY_NAME:
         raise ValueError(
             f"{kind} optimizer_options.ns_dtype must be one of "
-            f"{sorted(_NS_DTYPE_BY_NAME)}, got {raw_ns_dtype!r}"
+            f"{sorted(_NS_DTYPE_BY_NAME)}, got {ns_dtype_name!r}"
         )
-    ns_dtype_name = raw_ns_dtype
 
     return MatrixOptimizerConfig(
         kind=kind,
@@ -853,9 +869,12 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         p_local = local_tensor(param)
         if weight_decay != 0.0:
             p_local.mul_(1.0 - lr * weight_decay)
-        adjusted_lr = adjust_matrix_lr(
-            lr, _ADJUST_LR_FN_BY_PRESET[str(group["kind"])], param.shape
-        )
+        adjust_lr_fn = _MATRIX_PRESETS[str(group["kind"])].adjust_lr_fn
+        if adjust_lr_fn is None:
+            raise ValueError(
+                f"preset {group['kind']!r} does not define an orthogonal adjust_lr_fn"
+            )
+        adjusted_lr = adjust_matrix_lr(lr, adjust_lr_fn, param.shape)
         p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
     @staticmethod
