@@ -14,11 +14,11 @@ groups and strict FP32/BF16 numerical stratification. It runs on a single
 device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
 splits across ranks is refused:
 
-* ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
-  with :class:`torch.optim.Muon`. ``matrix_lr`` is required and
+* ``muon``: Keller Jordan's Muon (original LR scaling), bitwise-aligned with
+  :class:`torch.optim.Muon`. ``matrix_lr`` is required and
   ``matrix_weight_decay`` is 0 unless set.
-* ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
-  defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
+* ``moonlight``: Moonshot's RMS-matched scaling, defaulting ``matrix_lr`` and
+  ``matrix_weight_decay`` to the AdamW values.
 """
 
 from __future__ import annotations
@@ -38,14 +38,14 @@ from specforge.utils import print_on_rank0
 
 logger = logging.getLogger(__name__)
 
-#: The LR rule each built-in matrix optimizer preset fixes.
+#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
+MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon")
+
+#: The LR scaling rule each orthogonal-update preset fixes.
 _ADJUST_LR_FN_BY_PRESET: Dict[str, str] = {
     "moonlight": "match_rms_adamw",
     "muon": "original",
 }
-
-#: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
-MATRIX_OPTIMIZERS: Tuple[str, ...] = tuple(_ADJUST_LR_FN_BY_PRESET)
 
 #: Quintic Newton-Schulz coefficients matching ``torch.optim.Muon``.
 DEFAULT_NS_COEFFICIENTS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -66,9 +66,6 @@ _COMMON_EXTRA_KEYS = frozenset(
         "nesterov",
         "ns_steps",
         "ns_dtype",
-        "ns_coefficients",
-        "ns_eps",
-        "adjust_lr_fn",
     }
 )
 
@@ -149,9 +146,6 @@ class MatrixOptimizerConfig:
     nesterov: bool
     ns_steps: int
     ns_dtype_name: str
-    ns_coefficients: Tuple[float, float, float]
-    ns_eps: float
-    adjust_lr_fn: str
 
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
@@ -249,35 +243,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         )
     ns_dtype_name = raw_ns_dtype
 
-    raw_coeffs = extra.get("ns_coefficients", DEFAULT_NS_COEFFICIENTS)
-    if (
-        not isinstance(raw_coeffs, (tuple, list))
-        or len(raw_coeffs) != 3
-        or not all(_is_real_number(c) for c in raw_coeffs)
-    ):
-        raise ValueError(
-            f"{kind} optimizer_options.ns_coefficients must be a 3-element sequence "
-            f"of finite floats, got {raw_coeffs!r}"
-        )
-    ns_coefficients = (float(raw_coeffs[0]), float(raw_coeffs[1]), float(raw_coeffs[2]))
-
-    raw_ns_eps = extra.get("ns_eps", DEFAULT_NS_EPS)
-    if not _is_real_number(raw_ns_eps) or float(raw_ns_eps) <= 0.0:
-        raise ValueError(
-            f"{kind} optimizer_options.ns_eps must be a positive finite float, "
-            f"got {raw_ns_eps!r}"
-        )
-    ns_eps = float(raw_ns_eps)
-
-    # The preset is the choice of LR rule; the option may only restate it.
-    adjust_lr_fn = _ADJUST_LR_FN_BY_PRESET[kind]
-    if extra.get("adjust_lr_fn", adjust_lr_fn) != adjust_lr_fn:
-        raise ValueError(
-            f"optimizer={kind!r} fixes adjust_lr_fn={adjust_lr_fn!r}, got "
-            f"{extra['adjust_lr_fn']!r}; pick the rule by preset: "
-            f"{_ADJUST_LR_FN_BY_PRESET}"
-        )
-
     return MatrixOptimizerConfig(
         kind=kind,
         matrix_lr=matrix_lr,
@@ -290,9 +255,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         nesterov=nesterov,
         ns_steps=ns_steps,
         ns_dtype_name=ns_dtype_name,
-        ns_coefficients=ns_coefficients,
-        ns_eps=ns_eps,
-        adjust_lr_fn=adjust_lr_fn,
     )
 
 
@@ -690,6 +652,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             cleaned_groups.append(group)
 
         defaults: Dict[str, Any] = {
+            "kind": config.kind,
             "lr": config.adamw_lr,
             "weight_decay": config.adamw_weight_decay,
             "betas": config.betas,
@@ -698,9 +661,6 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             "nesterov": config.nesterov,
             "ns_steps": config.ns_steps,
             "ns_dtype": config.ns_dtype_name,
-            "ns_coefficients": config.ns_coefficients,
-            "ns_eps": config.ns_eps,
-            "adjust_lr_fn": config.adjust_lr_fn,
         }
         super().__init__(cleaned_groups, defaults)
 
@@ -821,9 +781,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Newton-Schulz of one whole update matrix, with the group's settings."""
         return newton_schulz_orthogonalize(
             update,
-            ns_coefficients=tuple(group["ns_coefficients"]),
             ns_steps=int(group["ns_steps"]),
-            eps=float(group["ns_eps"]),
             ns_dtype=_NS_DTYPE_BY_NAME[group["ns_dtype"]],
         )
 
@@ -837,7 +795,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         p_local = _local_tensor(param)
         if weight_decay != 0.0:
             p_local.mul_(1.0 - lr * weight_decay)
-        adjusted_lr = adjust_matrix_lr(lr, str(group["adjust_lr_fn"]), param.shape)
+        adjusted_lr = adjust_matrix_lr(
+            lr, _ADJUST_LR_FN_BY_PRESET[str(group["kind"])], param.shape
+        )
         p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
     def _step_whole_matrices(

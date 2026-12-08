@@ -385,21 +385,15 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             OptimizerSpec(kind="moonlight", lr=1e-4, weight_decay=0.05)
         )
 
-        # The preset fixes adjust_lr_fn; the option may only restate it.
-        validate_optimizer_spec(
-            OptimizerSpec(kind="moonlight", extra={"adjust_lr_fn": "match_rms_adamw"})
-        )
-        for kind, other_rule in (
-            ("muon", "match_rms_adamw"),
-            ("moonlight", "original"),
+        # Internal-only knobs are not exposed as optimizer_options.
+        for forbidden_key, value in (
+            ("adjust_lr_fn", "original"),
+            ("ns_coefficients", (3.0, -4.0, 2.0)),
+            ("ns_eps", 1e-6),
         ):
-            with self.assertRaisesRegex(ValueError, "fixes adjust_lr_fn"):
+            with self.assertRaisesRegex(ValueError, "unknown optimizer_options"):
                 validate_optimizer_spec(
-                    OptimizerSpec(
-                        kind=kind,
-                        lr=1e-4,
-                        extra={"matrix_lr": 0.02, "adjust_lr_fn": other_rule},
-                    )
+                    OptimizerSpec(kind="moonlight", extra={forbidden_key: value})
                 )
 
         # Unknown option, bad ns_dtype, bad ns_steps, bad momentum.
